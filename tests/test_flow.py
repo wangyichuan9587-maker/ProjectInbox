@@ -536,3 +536,44 @@ def test_update_only_checks_the_fields_being_changed(flow):
     base = [sys.executable, '-m', 'server.cli', '--home', str(f.root)]
     odd = subprocess.run(base + ['update', task['id'], '--changes', '{"task_id":"TASK-9"}'], capture_output=True, text=True)
     assert odd.returncode == 2 and '禁止修改字段' in json.loads(odd.stderr)['error']
+
+
+def set_merge_tests(f, command):
+    """给合成仓库那个项目配上合并前全量测试命令。"""
+    path = Path(f.root) / 'config/projects.yaml'
+    data = yaml.safe_load(path.read_text())
+    for p in data['projects']:
+        p['merge_tests'] = command
+    path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+
+
+def test_done_runs_merge_tests_before_merging(flow):
+    """配了 merge_tests：done 先在工作区跑全量，过了才合并，备注记上用时。"""
+    f, project = flow
+    task_id, workspace = finished(f)
+    set_merge_tests(f, 'test -f feature.txt && touch ../full-suite-ran')
+    result = f.done(task_id)
+    assert result['merged'] and result['merge_tests']['command'].startswith('test -f')
+    assert (workspace.parent / 'full-suite-ran').exists()
+    assert '合并前全量测试通过' in f.tasks.get_task(task_id)['notes']
+
+
+def test_done_refuses_to_merge_when_merge_tests_fail(flow):
+    """全量没过：不合并、不删工作区、卡片留在待验收，备注里写清楚。"""
+    f, project = flow
+    task_id, workspace = finished(f)
+    set_merge_tests(f, 'echo 全量挂了; exit 1')
+    with pytest.raises(ValueError, match='合并前全量测试没过.*全量挂了'):
+        f.done(task_id)
+    assert f.tasks.get_task(task_id)['status'] == 'review'
+    assert workspace.exists() and not (project / 'feature.txt').exists()
+    assert '合并前全量测试没过' in f.tasks.get_task(task_id)['notes']
+    marked = f.accept(task_id, merge=False)
+    assert not marked['merged'] and 'merge_tests' not in marked
+
+
+def test_no_merge_tests_configured_merges_as_before(flow):
+    f, project = flow
+    task_id, workspace = finished(f)
+    result = f.done(task_id)
+    assert result['merged'] and 'merge_tests' not in result

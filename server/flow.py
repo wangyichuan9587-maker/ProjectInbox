@@ -281,8 +281,34 @@ class Flow:
         return dict(task_id=task_id, accepted=True, status=status, verified=verified)
 
     # ---------- 只有用户能走的门 ----------
+    def _merge_tests(self, task_id):
+        """合并前在工作区跑项目的全量测试（projects.yaml 里该项目的 merge_tests）。
+
+        没配、工作区不在、或工作区状态本来就过不了合并检查时跳过，交给后面的检查报错。
+        不过就不合并、卡片留在待验收。测试要跑几分钟，所以在锁外跑；返回跑测试时任务分支的提交，
+        合并时再核一遍没变。
+        """
+        task, claim = self.tasks.get_task(task_id), self.claim(task_id)
+        if task['status'] not in ('review', 'done') or not (claim and claim.get('workspace') and claim.get('project')):
+            return None
+        command = str(self._project(claim['project']).get('merge_tests') or '').strip()
+        if not command or not Path(claim['workspace']).exists():
+            return None
+        facts = ws.state(claim['workspace'], claim['base_commit'])
+        if facts['dirty'] or facts['branch'] != claim['branch']:
+            return None
+        tested = ws.branch_head(claim['repo'], claim['branch'])
+        timeout = int(self.registry.settings().get('merge_test_timeout_seconds', 3600))
+        passed, output, seconds = checks.run_tests(claim['workspace'], command, timeout)
+        if passed is False:
+            with self.store.lock():
+                self._note(task_id, f'合并前全量测试没过（{command}，用时 {seconds} 秒），没有合并，卡片仍待验收。')
+            raise ValueError(f'合并前全量测试没过（{command}，用时 {seconds} 秒），没有合并，卡片仍待验收。输出末尾：\n{output}')
+        return dict(head=tested, command=command, seconds=seconds)
+
     def accept(self, task_id, merge=True):
         self.tasks._id(task_id)
+        tested = self._merge_tests(task_id) if merge else None
         with self.store.lock():
             task = self.tasks.get_task(task_id, _locked=True)
             claim = self.claim(task_id)
@@ -301,6 +327,10 @@ class Flow:
                 reported, tip = claim.get('reported_head'), ws.branch_head(claim['repo'], claim['branch'])
                 if reported and tip and tip != reported:
                     raise ValueError(f'任务分支 {claim["branch"]} 在汇报之后又有了新提交（汇报时 {reported[:8]}，现在 {tip[:8]}），这些提交没有经过程序核验。可以 reject 退回，让 agent 重新汇报；确认无误想直接用，就自己合并后运行 project-inbox accept {task_id} --no-merge')
+                if tested and tip != tested['head']:
+                    raise ValueError(f'跑全量测试期间任务分支 {claim["branch"]} 变了（测的是 {tested["head"][:8]}，现在 {tip[:8]}），没有合并，请重新运行。')
+                if tested:
+                    result['merge_tests'] = dict(command=tested['command'], seconds=tested['seconds'])
                 result['merged_head'] = ws.merge_fast_forward(claim['repo'], claim['branch'], claim['base_branch'])
                 result['merged'] = True
                 # 合并已经完成，删工作区失败不能让卡片停在待验收：照常标完成，把原因写进结果和备注
@@ -324,6 +354,8 @@ class Flow:
                 merged_text = f"已快进合并到 {claim['base_branch']}（{result['merged_head'][:8]}），工作区已删除，分支 {claim['branch']} 保留。"
             else:
                 merged_text = f"已快进合并到 {claim['base_branch']}（{result['merged_head'][:8]}），工作区未删除：{result['warning']}"
+            if result.get('merge_tests'):
+                merged_text = f"合并前全量测试通过（{result['merge_tests']['command']}，用时 {result['merge_tests']['seconds']} 秒）。" + merged_text
             self._note(task_id, '用户验收通过。' + merged_text)
         return result
 
