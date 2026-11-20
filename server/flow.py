@@ -113,7 +113,10 @@ class Flow:
             self._note(task_id, f'交接单由 {author} 提交' + ('，有待确认问题，留在收件箱。' if waiting else '，进入待办，可以领取。'))
             task = self.tasks.get_task(task_id, _locked=True)
         message = f'{task_id} 已建好。' + (f'还有 {len(handoff["open_questions"])} 个待确认问题，卡片留在收件箱并标了「待确认」；确认后带上 task_id 重新提交交接单即可。' if waiting else '已进入待办，执行会话可以领取。')
-        return dict(task_id=task_id, status=task['status'], waiting_for_confirmation=waiting, open_questions=handoff['open_questions'], message=message)
+        warnings = checks.command_warnings(project.get('path', ''), handoff['verify']['tests'])
+        if warnings:
+            message += '注意：' + ''.join(warnings)
+        return dict(task_id=task_id, status=task['status'], waiting_for_confirmation=waiting, open_questions=handoff['open_questions'], warnings=warnings, message=message)
 
     # ---------- 领取 ----------
     def _claimable_reason(self, task):
@@ -177,17 +180,22 @@ class Flow:
                 except (ValueError, OSError) as error:
                     refused.append(dict(task_id=task_id, reason='建工作区失败：' + str(error)[:300]))
                     continue
+                try:
+                    linked = ws.link_shared(space['repo'], space['workspace'], proj.get('workspace_links'))
+                except (ValueError, OSError):
+                    linked = []
                 now = self._now()
                 record = dict(task_id=task_id, agent=agent, claimed_at=now, active=True, project=proj['id'], **{k: space[k] for k in ['repo', 'workspace', 'branch', 'base_branch', 'base_commit']}, adopted=bool(space.get('adopted') or previous.get('adopted')), reported_head=previous.get('reported_head', ''), history=previous.get('history', []) + [dict(event='claim', agent=agent, at=now)])
                 # 先改卡片状态再记领取：状态改失败时卡片仍在待办、也没有领取记录，不会出现两个会话同时领到
                 self._edit(task_id, '--status', STATES['in_progress'], '--assignee', '@' + agent)
                 self._save('claims', task_id, record)
-                self._note(task_id, f'{agent} 领取。工作区 {space["workspace"]}（分支 {space["branch"]}，{"沿用已有" if space["reused"] else "新建"}{"，用的是会话自己的文件夹" if space.get("adopted") else ""}）。')
+                self._note(task_id, f'{agent} 领取。工作区 {space["workspace"]}（分支 {space["branch"]}，{"沿用已有" if space["reused"] else "新建"}{"，用的是会话自己的文件夹" if space.get("adopted") else ""}）。' + (f'已从主目录软链：{"、".join(linked)}。' if linked else ''))
                 if here and not space.get('adopted'):
                     claimed_note = f"这张卡已有工作区，沿用 {space['workspace']}，--here 没有生效：请到那个文件夹里改。"
                 else:
                     claimed_note = ''
-                claimed.append(dict(task_id=task_id, title=task['title'], project=proj['id'], workspace=space['workspace'], note=claimed_note, branch=space['branch'], base_branch=space['base_branch'], evidence_dir=str(self.evidence_dir(task_id)), handoff={k: v for k, v in handoff.items() if k not in ['inherit']}, rules=CLAIM_RULES, report_template=report_template(handoff, task_id)['blank']))
+                template = report_template(handoff, task_id)
+                claimed.append(dict(task_id=task_id, title=task['title'], project=proj['id'], workspace=space['workspace'], note=claimed_note, linked=linked, branch=space['branch'], base_branch=space['base_branch'], evidence_dir=str(self.evidence_dir(task_id)), handoff={k: v for k, v in handoff.items() if k not in ['inherit']}, rules=CLAIM_RULES, report_template=template['blank'], report_rules=template['rules']))
         return dict(claimed=claimed, refused=refused, message=f'领到 {len(claimed)} 张卡' + (f'，{len(refused)} 张没领到' if refused else '') + '。')
 
     def _active_claim(self, task_id, agent=None):
@@ -281,15 +289,42 @@ class Flow:
         return dict(task_id=task_id, accepted=True, status=status, verified=verified)
 
     # ---------- 只有用户能走的门 ----------
+    def _merge_later(self, task, claim):
+        """用 --no-merge 标了完成但还没合并的卡：之后仍可用 accept / done 补做合并。"""
+        history = (claim or {}).get('history', [])
+        return bool(task['status'] == 'done' and claim and claim.get('workspace') and any(h.get('event') == 'accept' and not h.get('merged') for h in history) and not any(h.get('event') == 'accept' and h.get('merged') for h in history))
+
+    def guard_caller_project(self, task_id, cwd):
+        """命令行 done / accept 用：站在别的项目目录里，不能验收这张卡。
+
+        2026-11-20 EditR 的会话把 Hub 的 TASK-167、169 又验收了一遍：白跑一趟全量、占住测试机、
+        还在卡片上留了一句错的备注。验收和合并只在卡片自己项目的会话里做。
+        不在任何已注册项目目录里（或就在收件箱自己的目录里）时不拦。
+        """
+        here = Path(cwd).resolve()
+        if here == self.root or self.root in here.parents:
+            return
+        project_id = self.tasks.get_task(task_id).get('project')
+        inside = lambda p: any(here == root or root in here.parents for root in [Path(x).resolve() for x in [p.get('path', '')] + list(p.get('worktrees', [])) if x])
+        mine = [p for p in self.registry.list_projects() if inside(p)]
+        if not project_id or not mine or any(p['id'] == project_id for p in mine):
+            return
+        owner = next((p for p in self.registry.list_projects() if p['id'] == project_id), None)
+        raise ValueError(f"{task_id} 属于项目 {owner['name'] if owner else project_id}，这条命令却是在项目 {mine[0]['name']} 的目录里运行的：验收和合并请在卡片自己项目的会话里做，这次什么都没做、也没有跑测试。" + (f"确实要在这里代办，先 cd 到 {owner['path']} 再运行。" if owner and owner.get('path') else ''))
+
     def _merge_tests(self, task_id):
         """合并前在工作区跑项目的全量测试（projects.yaml 里该项目的 merge_tests）。
 
         没配、工作区不在、或工作区状态本来就过不了合并检查时跳过，交给后面的检查报错。
         不过就不合并、卡片留在待验收。测试要跑几分钟，所以在锁外跑；返回跑测试时任务分支的提交，
         合并时再核一遍没变。
+        注定合并不了的情况也跳过，不白跑一趟：卡片已经验收合并过、汇报之后任务分支又多了提交、
+        主分支已经往前走（没法快进）。2026-11-20 TASK-131 就是先测了约 10 分钟才被告知接不上主分支。
         """
         task, claim = self.tasks.get_task(task_id), self.claim(task_id)
         if task['status'] not in ('review', 'done') or not (claim and claim.get('workspace') and claim.get('project')):
+            return None
+        if task['status'] == 'done' and not self._merge_later(task, claim):
             return None
         command = str(self._project(claim['project']).get('merge_tests') or '').strip()
         if not command or not Path(claim['workspace']).exists():
@@ -298,6 +333,8 @@ class Flow:
         if facts['dirty'] or facts['branch'] != claim['branch']:
             return None
         tested = ws.branch_head(claim['repo'], claim['branch'])
+        if (claim.get('reported_head') and tested != claim['reported_head']) or not ws.can_fast_forward(claim['repo'], claim['branch'], claim['base_branch']):
+            return None
         timeout = int(self.registry.settings().get('merge_test_timeout_seconds', 3600))
         passed, output, seconds = checks.run_tests(claim['workspace'], command, timeout)
         if passed is False:
@@ -313,7 +350,7 @@ class Flow:
             task = self.tasks.get_task(task_id, _locked=True)
             claim = self.claim(task_id)
             # 用 done 标完成但没合并的卡，之后仍可用 accept 补做合并
-            merge_later = merge and task['status'] == 'done' and claim and claim.get('workspace') and any(h.get('event') == 'accept' and not h.get('merged') for h in claim.get('history', [])) and not any(h.get('event') == 'accept' and h.get('merged') for h in claim.get('history', []))
+            merge_later = merge and self._merge_later(task, claim)
             if task['status'] != 'review' and not merge_later:
                 raise ValueError(f'{task_id} 现在是 {task["status"]}，只有待验收（review）的卡能验收通过')
             result = dict(task_id=task_id, status='done', merged=False, workspace_removed=False)
@@ -474,6 +511,9 @@ class Flow:
         """
         claim = self.claim(task_id)
         if claim and claim.get('workspace'):
+            task = self.tasks.get_task(task_id)
+            if task['status'] == 'done' and not self._merge_later(task, claim):
+                raise ValueError(f'{task_id} 已经是完成状态（此前已验收），这次什么都没做，也没有跑测试。')
             try:
                 return self.accept(task_id)
             except ValueError as error:

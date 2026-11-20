@@ -1,6 +1,8 @@
 """汇报时程序自己做的核验：截图在不在、提交在不在对的分支、测试是不是真过了。"""
 import os
 from pathlib import Path
+import re
+import shlex
 import signal
 import subprocess
 import tempfile
@@ -77,3 +79,39 @@ def run_tests(workspace, command, timeout):
             proc.wait()
             return False, f'测试超过 {timeout} 秒没跑完，已停止。\n' + _tail(log), round(time.monotonic() - started)
         return proc.returncode == 0, _tail(log), round(time.monotonic() - started)
+
+
+SEPARATORS = ('&&', '||', ';', '|')
+FILE_LIKE = re.compile(r'\.(py|R|r|sh|js|mjs|ts|tsx|json|ya?ml|toml)\Z')
+
+
+def command_warnings(project_path, command):
+    """交接单提交时粗查测试命令：命令里像路径的词，在项目主目录里找不到就提醒。
+
+    只提醒、不退回：这张卡要新建的测试文件此刻本来就不存在。但写错的路径（TASK-170 把
+    run_tests.R 写成 tests/run_tests.R）要到施工完、交汇报时才炸，所以提交时就说出来。
+    认得 `cd 目录 &&` 换目录；带通配符、变量、等号的词不查。
+    """
+    if command.strip().lower() == 'none' or not project_path or not Path(project_path).is_dir():
+        return []
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return ['verify.tests 的引号没有配对，shell 跑不起来，请改对后带 task_id 重交。']
+    base, missing = Path(project_path), []
+    for index, word in enumerate(words):
+        if word in SEPARATORS:
+            continue
+        if index and words[index - 1] == 'cd' and (index == 1 or words[index - 2] in SEPARATORS):
+            base = base / word
+            if not base.is_dir():
+                missing.append(word)
+            continue
+        if word.startswith(('-', '~', '/')) or any(c in word for c in '*?$={}<>') or '://' in word:
+            continue
+        path = word.split('::')[0]
+        if ('/' in path or FILE_LIKE.search(path)) and not (base / path).exists() and path not in missing:
+            missing.append(path)
+    if not missing:
+        return []
+    return ['verify.tests 里这些路径在项目主目录里现在找不到：' + '、'.join(missing[:8]) + '。如果是这张卡要新建的文件可以不管；否则汇报时程序重跑这条命令必然失败，请改对后带 task_id 重交。']

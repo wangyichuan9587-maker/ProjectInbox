@@ -577,3 +577,96 @@ def test_no_merge_tests_configured_merges_as_before(flow):
     task_id, workspace = finished(f)
     result = f.done(task_id)
     assert result['merged'] and 'merge_tests' not in result
+
+
+def set_project(f, **fields):
+    """给合成仓库那个项目加配置项。"""
+    path = Path(f.root) / 'config/projects.yaml'
+    data = yaml.safe_load(path.read_text())
+    for p in data['projects']:
+        p.update(fields)
+    path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+
+
+def test_done_on_finished_card_does_nothing_and_runs_no_tests(flow):
+    """已经验收合并过的卡再跑 done：直接说已完成，不跑全量、不往备注里写「仍待验收」。"""
+    f, project = flow
+    task_id, workspace = finished(f)
+    marker = workspace.parent / 'full-suite-ran'
+    set_merge_tests(f, 'touch ../full-suite-ran')
+    assert f.done(task_id)['merged']
+    marker.unlink()
+    set_merge_tests(f, 'touch ../full-suite-ran; exit 1')
+    with pytest.raises(ValueError, match='已经是完成状态'):
+        f.done(task_id)
+    with pytest.raises(ValueError, match='只有待验收'):
+        f.accept(task_id)
+    assert not marker.exists() and '仍待验收' not in f.tasks.get_task(task_id)['notes']
+
+
+def test_merge_tests_skipped_when_branch_cannot_fast_forward(flow):
+    """主分支已经往前走：先告诉用户接不上，不白跑一趟全量。"""
+    f, project = flow
+    task_id, workspace = finished(f)
+    set_merge_tests(f, 'touch ../full-suite-ran')
+    commit(project, 'main-only.txt')
+    with pytest.raises(ValueError, match='没法快进合并'):
+        f.done(task_id)
+    assert not (workspace.parent / 'full-suite-ran').exists() and f.tasks.get_task(task_id)['status'] == 'review'
+
+
+def test_done_refused_from_another_projects_folder(flow):
+    """站在别的项目目录里不能验收这张卡；回到卡片自己的项目目录就可以。"""
+    f, project = flow
+    task_id, workspace = finished(f)
+    other = project.parent / 'other'
+    repo(other)
+    base = [sys.executable, '-m', 'server.cli', '--home', str(f.root)]
+    env = dict(__import__('os').environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+    refused = subprocess.run(base + ['done', task_id], capture_output=True, text=True, cwd=other, env=env)
+    assert refused.returncode == 2 and '属于项目 editr' in json.loads(refused.stderr)['error']
+    assert f.tasks.get_task(task_id)['status'] == 'review' and workspace.is_dir()
+    done = subprocess.run(base + ['done', task_id], capture_output=True, text=True, cwd=project, env=env)
+    assert done.returncode == 0 and json.loads(done.stdout)['merged']
+
+
+def test_claim_links_shared_untracked_files_into_workspace(flow):
+    """项目配了 workspace_links：领取时把主目录里没进版本控制的环境软链进工作区，且不算没提交的改动。"""
+    f, project = flow
+    (project / '.venv/bin').mkdir(parents=True)
+    (project / '.venv/bin/python').write_text('#!/bin/sh\n')
+    (project / 'tracked.txt').write_text('x\n')
+    git(project, 'add', 'tracked.txt')
+    git(project, '-c', 'user.name=F', '-c', 'user.email=f@example.invalid', 'commit', '-q', '-m', 'tracked')
+    set_project(f, workspace_links=['.venv', 'tracked.txt', 'missing-dir', '../escape', '/etc'])
+    task_id = f.submit_handoff(handoff(verify={'tests': 'test -x .venv/bin/python || test -f .venv/bin/python', 'screenshots': True}), 'claude-code')['task_id']
+    pack = f.claim_tasks('codex', [task_id])['claimed'][0]
+    workspace = Path(pack['workspace'])
+    assert pack['linked'] == ['.venv'] and (workspace / '.venv').is_symlink() and (workspace / '.venv/bin/python').exists()
+    assert not (workspace / 'tracked.txt').is_symlink() and '已从主目录软链' in f.tasks.get_task(task_id)['notes']
+    commit(workspace)
+    shot(f, task_id)
+    assert f.submit_report(report(task_id), 'codex')['accepted']
+    assert f.claim_tasks('codex', [task_id])['refused']
+
+
+def test_report_rules_spell_out_what_gets_reports_bounced(flow):
+    """汇报单空表和领取包里写明硬规则：三选一的结果词、截图只写文件名、工作区要干净、程序会重跑哪条命令。"""
+    f, _ = flow
+    task_id = f.submit_handoff(handoff(), 'claude-code')['task_id']
+    pack = f.claim_tasks('codex', [task_id])['claimed'][0]
+    rules = '\n'.join(pack['report_rules'])
+    assert pack['report_rules'] == f.report_template(task_id)['rules']
+    assert '实际操作验证、仅自动测试、未测' in rules and '只写文件名' in rules and '至少登记一张' in rules and 'git status 为空' in rules and '`test -f feature.txt`' in rules
+
+
+def test_handoff_warns_about_paths_missing_from_test_command(flow):
+    """测试命令里的路径在项目里找不到：提交时就提醒（不退回，可能是这张卡要新建的文件）。"""
+    f, project = flow
+    (project / 'frontend').mkdir()
+    (project / 'run_tests.R').write_text('')
+    fine = f.submit_handoff(handoff(verify={'tests': "Rscript run_tests.R && cd frontend && npm test -- --run -k 'a or b'", 'screenshots': False}), 'x')
+    assert fine['warnings'] == [] and '注意' not in fine['message']
+    odd = f.submit_handoff(handoff(verify={'tests': 'Rscript tests/run_tests.R && .venv/bin/python -m pytest tests/test_new.py::test_a', 'screenshots': False}), 'x')
+    assert odd['status'] == 'todo' and len(odd['warnings']) == 1
+    assert all(x in odd['warnings'][0] for x in ['tests/run_tests.R', '.venv/bin/python', 'tests/test_new.py']) and '注意' in odd['message']

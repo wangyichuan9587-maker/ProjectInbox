@@ -42,12 +42,11 @@ def repo_root(project_path):
     return Path(result.stdout.strip()).resolve()
 
 
-def _exclude(repo):
-    """把 .worktrees/ 写进该仓库的 .git/info/exclude：只在本机生效，不改项目里的任何文件。"""
+def _exclude(repo, line='/' + WORKTREES_DIR + '/'):
+    """把一行（默认 .worktrees/）写进该仓库的 .git/info/exclude：只在本机生效，不改项目里的任何文件。"""
     common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'))
     exclude = common / 'info/exclude'
     exclude.parent.mkdir(parents=True, exist_ok=True)
-    line = '/' + WORKTREES_DIR + '/'
     current = exclude.read_text() if exclude.exists() else ''
     if line not in current.splitlines():
         with exclude.open('a') as f:
@@ -109,6 +108,35 @@ def ensure_worktree(project_path, task_id, inherit=None):
     else:
         git(repo, 'worktree', 'add', '-b', branch, str(workspace), base_commit)
     return dict(repo=str(repo), workspace=str(workspace.resolve()), branch=branch, base_branch=base_branch, base_commit=base_commit, reused=exists)
+
+
+def link_shared(repo, workspace, names):
+    """把主目录里不进版本控制的共用文件（.venv、node_modules、CLAUDE.md 之类）软链进任务工作区。
+
+    新工作区里没有这些东西，汇报时程序重跑测试命令就会因为缺环境失败（TASK-160、161、162、166 都是这样被退回的）。
+    只链主目录里确实有、没被 git 跟踪、工作区里还没有的；只做软链，不拷贝、不覆盖。
+    链好的路径写进 .git/info/exclude，免得被当成没提交的改动。返回这次链上的相对路径。
+    """
+    repo, workspace = Path(repo), Path(workspace)
+    linked = []
+    for name in names or []:
+        rel = Path(str(name))
+        if not rel.parts or rel.is_absolute() or '..' in rel.parts:
+            continue
+        source, target = repo / rel, workspace / rel
+        if not source.exists() or target.exists() or target.is_symlink() or not target.parent.is_dir():
+            continue
+        if git(repo, 'ls-files', '--error-unmatch', '--', rel.as_posix(), check=False).returncode == 0:
+            continue
+        target.symlink_to(source)
+        _exclude(repo, '/' + rel.as_posix())
+        linked.append(rel.as_posix())
+    return linked
+
+
+def can_fast_forward(repo, branch, base_branch):
+    """主分支是不是任务分支的祖先：是才能快进合并。跑全量测试之前先问一句，省得白跑。"""
+    return git(repo, 'merge-base', '--is-ancestor', 'refs/heads/' + base_branch, 'refs/heads/' + branch, check=False).returncode == 0
 
 
 def adopt_worktree(project_path, task_id, here):

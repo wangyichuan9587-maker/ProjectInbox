@@ -83,7 +83,7 @@ def main():
             from .handoff import agent_handoff
             result=agent_handoff(root,args['task_ids'],args['deploy'],args['mode'])
         elif command=='create': result=tasks.create_task(**args)
-        elif command=='done': result=flow.done(args['task_id'])
+        elif command=='done': flow.guard_caller_project(args['task_id'],os.getcwd());result=flow.done(args['task_id'])
         elif command=='note': result=flow.note(args['task_id'],args['text'])
         elif command=='handoff-template': result=handoff_template()
         elif command=='submit-handoff': result=flow.submit_handoff(read_form(args['file']),args['author'])
@@ -91,7 +91,7 @@ def main():
         elif command=='release': result=flow.release_task(args['task_id'],args['reason'],args['agent'])
         elif command=='report-template': result=flow.report_template(args['task_id'])
         elif command=='submit-report': result=flow.submit_report(read_form(args['file']),args['agent'])
-        elif command=='accept': result=flow.accept(args['task_id'],merge=not args['no_merge'])
+        elif command=='accept': flow.guard_caller_project(args['task_id'],os.getcwd());result=flow.accept(args['task_id'],merge=not args['no_merge'])
         elif command=='reject': result=flow.reject(args['task_id'],args['comment'])
         elif command=='cancel': result=flow.cancel(args['task_id'],args['reason'])
         elif command=='workspace':
