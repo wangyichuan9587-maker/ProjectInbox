@@ -416,6 +416,7 @@ def report_template(handoff, task_id):
         f"acceptance 每条的 result 只能原样填这三个词之一：{'、'.join(RESULTS)}；填「未测」必须在 note 里写原因。",
         f'截图只写文件名（不带目录），文件放在 work/evidence/{task_id}/ 下。' + ('这张卡的交接单要求截图：screenshots 至少登记一张。' if handoff['verify']['screenshots'] else ''),
         '交之前工作区要干净：改动都已 git commit，也没有多出来的未跟踪文件（git status 为空）。',
+        '交之前任务分支要跟上主分支（主分支有新提交就先 git merge 进来），进度日志和文档也要先提交；交了之后再有新提交，必须重新交一次汇报。',
         '交接单写明项目没有测试，程序不重跑测试。' if tests.strip().lower() == 'none' else f'程序会在工作区里原样重跑 `{tests}`：先自己在工作区里跑通再交。命令本身跑不起来（路径不对、缺环境）就告诉用户，不要换一条命令凑数。',
     ]
     return {'version': REPORT_VERSION, 'fields': REPORT_FIELDS, 'required': REQUIRED_REPORT, 'rules': rules, 'blank': blank, 'example': EXAMPLE_REPORT}

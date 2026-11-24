@@ -33,6 +33,7 @@ def main():
         cmd.add_argument('--limit',type=int,default=50)
     for name in ['show','done','archive']:
         sub.add_parser(name).add_argument('task_id')
+    sub.add_parser('preflight',help='只读：现在验收能不能一次合进去（请用户验收前先跑）').add_argument('task_id')
     handoff=sub.add_parser('handoff',help='生成一个或多个任务的 Agent 交接指令')
     handoff.add_argument('--mode',choices=['execute','research'],default='execute',help='交接模式：execute 执行，research 只读调研')
     handoff.add_argument('task_ids',nargs='+')
@@ -84,6 +85,7 @@ def main():
             result=agent_handoff(root,args['task_ids'],args['deploy'],args['mode'])
         elif command=='create': result=tasks.create_task(**args)
         elif command=='done': flow.guard_caller_project(args['task_id'],os.getcwd());result=flow.done(args['task_id'])
+        elif command=='preflight': result=flow.preflight(args['task_id'])
         elif command=='note': result=flow.note(args['task_id'],args['text'])
         elif command=='handoff-template': result=handoff_template()
         elif command=='submit-handoff': result=flow.submit_handoff(read_form(args['file']),args['author'])

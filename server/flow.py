@@ -28,6 +28,7 @@ CLAIM_RULES = [
     '改完在 workspace 里 git commit（程序只认任务分支上的提交）。',
     '截图存到 evidence_dir，文件名写进汇报单。',
     '做完用 submit_report 交汇报单；被拒收就按提示改完再交。做不了就 release_task 放回并写原因。',
+    '交汇报之后任务分支上又有新提交（补改动、补文档、合进主分支）就再交一次 submit_report，待验收的卡可以直接再交；请用户验收前先运行 project-inbox preflight <TASK-n> 确认能合进去。',
     '不要合并、推送、部署；验收和合并由用户来做。',
 ]
 
@@ -198,10 +199,11 @@ class Flow:
                 claimed.append(dict(task_id=task_id, title=task['title'], project=proj['id'], workspace=space['workspace'], note=claimed_note, linked=linked, branch=space['branch'], base_branch=space['base_branch'], evidence_dir=str(self.evidence_dir(task_id)), handoff={k: v for k, v in handoff.items() if k not in ['inherit']}, rules=CLAIM_RULES, report_template=template['blank'], report_rules=template['rules']))
         return dict(claimed=claimed, refused=refused, message=f'领到 {len(claimed)} 张卡' + (f'，{len(refused)} 张没领到' if refused else '') + '。')
 
-    def _active_claim(self, task_id, agent=None):
+    def _active_claim(self, task_id, agent=None, allow_review=False):
         task = self.tasks.get_task(task_id, _locked=True)
         claim = self.claim(task_id)
-        if task['status'] != 'in_progress' or not claim or not claim.get('active'):
+        allowed = ('in_progress', 'review') if allow_review else ('in_progress',)
+        if task['status'] not in allowed or not claim or not claim.get('active'):
             raise ValueError(f'{task_id} 不在进行中，或不是通过 claim_tasks 领取的')
         if agent and claim['agent'] != agent:
             raise ValueError(f'{task_id} 是 {claim["agent"]} 领取的，不是 {agent}')
@@ -234,16 +236,22 @@ class Flow:
         task_id = str(data.get('task') or '').strip().upper()
         self.tasks._id(task_id)
         with self.store.lock():
-            task, claim = self._active_claim(task_id, agent)
+            # 待验收的卡也能再交一次汇报：汇报后又提交了改动、或跟上了主分支，重新核验即可，不用退回换卡号
+            task, claim = self._active_claim(task_id, agent, allow_review=True)
             handoff = self.handoff(task_id)
             report = validate_report(data, handoff, task_id)
+            if task['status'] == 'review' and report['outcome'] != 'done':
+                raise ValueError(f'{task_id} 已在待验收，重新汇报只能是 done；做不下去请让用户退回')
         evidence_dir = self.evidence_dir(task_id)
         facts, problems, test = {}, [], None
         if report['outcome'] == 'done':
             problems += checks.evidence(evidence_dir, report['screenshots'], handoff['verify']['screenshots'])
             git_problems, facts = checks.commits(claim['workspace'], claim['base_commit'], claim.get('reported_head', ''), claim['branch'], claim.get('base_branch', ''))
             problems += git_problems
-            if not git_problems:
+            if not git_problems and not ws.can_fast_forward(claim['repo'], claim['branch'], claim['base_branch']) and not ws.already_merged(claim['repo'], claim['branch'], claim['base_branch']):
+                # 主分支已经往前走：现在交上去，用户说「验收通过」时一定合不进去，不如现在就拦
+                problems.append(f"主分支 {claim['base_branch']} 在施工期间有了新提交，验收时会合不进去：先在工作区运行 git merge {claim['base_branch']}（有冲突就解决并提交），重跑测试后再汇报。")
+            if not problems:
                 timeout = int(self.registry.settings().get('verify_timeout_seconds', 900))
                 passed, output, seconds = checks.run_tests(claim['workspace'], handoff['verify']['tests'], timeout)
                 test = dict(command=handoff['verify']['tests'], passed=passed, seconds=seconds, output=output)
@@ -251,12 +259,12 @@ class Flow:
                     problems.append(f'测试没过（{handoff["verify"]["tests"]}），报错见 test_output。')
         now = self._now()
         with self.store.lock():
-            task, current = self._active_claim(task_id, agent)
+            task, current = self._active_claim(task_id, agent, allow_review=True)
             if current.get('claimed_at') != claim.get('claimed_at'):
                 raise ValueError(f'{task_id} 在核验期间被重新领取，请重新汇报')
             if problems:
                 self._note(task_id, '汇报被拒收：' + '；'.join(problems))
-                return dict(task_id=task_id, accepted=False, status='in_progress', problems=problems, test_output=(test or {}).get('output', ''))
+                return dict(task_id=task_id, accepted=False, status=task['status'], problems=problems, test_output=(test or {}).get('output', ''))
             verified = []
             if report['outcome'] == 'done':
                 verified.append(f"任务分支 {claim['branch']} 上有 {len(facts['commits'])} 个新提交，工作区没有未提交的改动（{facts['head'][:8]}）。")
@@ -343,6 +351,43 @@ class Flow:
             raise ValueError(f'合并前全量测试没过（{command}，用时 {seconds} 秒），没有合并，卡片仍待验收。输出末尾：\n{output}')
         return dict(head=tested, command=command, seconds=seconds)
 
+    def preflight(self, task_id):
+        """只读：现在说「验收通过」能不能一次合进去。会话在请用户验收之前先跑一遍。
+
+        2026-11-20 到 11-24 的 12 张卡被拒了 8 次，都是用户说了验收通过才发现合不进去。
+        """
+        self.tasks._id(task_id)
+        task, claim = self.tasks.get_task(task_id), self.claim(task_id)
+        if not (claim and claim.get('workspace')):
+            return dict(task_id=task_id, status=task['status'], ready=task['status'] == 'review', problems=[] if task['status'] == 'review' else [f"卡片现在是 {task['status']}，不是待验收"])
+        if task['status'] in ('done', 'archived'):
+            return dict(task_id=task_id, status=task['status'], ready=False, problems=[f"卡片已经是 {task['status']}，不用再验收。"])
+        problems = []
+        if task['status'] != 'review':
+            problems.append(f"卡片现在是 {task['status']}，不是待验收：先交汇报。")
+        facts = ws.state(claim['workspace'], claim['base_commit'])
+        if not facts['exists']:
+            problems.append(f"工作区 {claim['workspace']} 不存在。")
+        else:
+            if facts['dirty']:
+                problems.append(f"工作区里有 {len(facts['dirty'])} 处没提交的改动：提交后重新汇报，或撤销。")
+            if facts['branch'] != claim['branch']:
+                problems.append(f"工作区现在在 {facts['branch'] or '（不在任何分支上）'}，不是任务分支 {claim['branch']}。")
+        reported, tip = claim.get('reported_head'), ws.branch_head(claim['repo'], claim['branch'])
+        if reported and tip and tip != reported:
+            problems.append(f"任务分支在汇报之后又有了新提交（汇报时 {reported[:8]}，现在 {tip[:8]}）：重新交一次汇报（submit-report），卡片不用退回。")
+        if not ws.can_fast_forward(claim['repo'], claim['branch'], claim['base_branch']) and not ws.already_merged(claim['repo'], claim['branch'], claim['base_branch']):
+            problems.append(f"主分支 {claim['base_branch']} 已经往前走，合不进去：在工作区 git merge {claim['base_branch']}，重跑测试后重新交汇报。")
+        try:
+            if ws.current_branch(claim['repo']) != claim['base_branch']:
+                problems.append(f"项目主目录现在不在 {claim['base_branch']} 分支上。")
+            blocked = ws.main_dir_conflicts(claim['repo'], claim['branch'], claim['base_branch'])
+            if blocked:
+                problems.append(f"项目主目录里有 {len(blocked)} 个没提交的文件会挡住合并（{'；'.join(blocked[:5])}）：先由用户决定提交还是撤销。")
+        except ValueError as error:
+            problems.append(str(error))
+        return dict(task_id=task_id, status=task['status'], ready=not problems, problems=problems)
+
     def accept(self, task_id, merge=True):
         self.tasks._id(task_id)
         tested = self._merge_tests(task_id) if merge else None
@@ -363,7 +408,7 @@ class Flow:
                 # 程序核验（重跑测试、查提交）的是汇报那一刻的提交；之后加到任务分支上的提交没人查过，不能跟着一起合并
                 reported, tip = claim.get('reported_head'), ws.branch_head(claim['repo'], claim['branch'])
                 if reported and tip and tip != reported:
-                    raise ValueError(f'任务分支 {claim["branch"]} 在汇报之后又有了新提交（汇报时 {reported[:8]}，现在 {tip[:8]}），这些提交没有经过程序核验。可以 reject 退回，让 agent 重新汇报；确认无误想直接用，就自己合并后运行 project-inbox accept {task_id} --no-merge')
+                    raise ValueError(f'任务分支 {claim["branch"]} 在汇报之后又有了新提交（汇报时 {reported[:8]}，现在 {tip[:8]}），这些提交没有经过程序核验。让做这张卡的会话在工作区重新交一次汇报（project-inbox submit-report，卡片不用退回），核验通过后再验收；确认无误想直接用，就自己合并后运行 project-inbox accept {task_id} --no-merge')
                 if tested and tip != tested['head']:
                     raise ValueError(f'跑全量测试期间任务分支 {claim["branch"]} 变了（测的是 {tested["head"][:8]}，现在 {tip[:8]}），没有合并，请重新运行。')
                 if tested:

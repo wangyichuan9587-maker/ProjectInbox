@@ -670,3 +670,57 @@ def test_handoff_warns_about_paths_missing_from_test_command(flow):
     odd = f.submit_handoff(handoff(verify={'tests': 'Rscript tests/run_tests.R && .venv/bin/python -m pytest tests/test_new.py::test_a', 'screenshots': False}), 'x')
     assert odd['status'] == 'todo' and len(odd['warnings']) == 1
     assert all(x in odd['warnings'][0] for x in ['tests/run_tests.R', '.venv/bin/python', 'tests/test_new.py']) and '注意' in odd['message']
+
+
+def test_re_report_in_review_covers_commits_added_after_report(flow):
+    """汇报后又提交了改动：原卡重新汇报就行，不用退回换卡号（TASK-172、175、186、134、188）。"""
+    f, project = flow
+    task_id, workspace = finished(f)
+    commit(workspace, 'later.txt', '验收前用户又提的小修改\n')
+    assert not f.preflight(task_id)['ready'] and '重新交一次汇报' in f.preflight(task_id)['problems'][0]
+    result = f.submit_report(report(task_id), 'codex')
+    assert result['accepted'] and result['status'] == 'review'
+    assert f.preflight(task_id) == dict(task_id=task_id, status='review', ready=True, problems=[])
+    assert f.accept(task_id)['merged'] and (project / 'later.txt').exists()
+
+
+def test_re_report_after_catching_up_with_main(flow):
+    """主分支被别的卡推进：会话合进主分支后重新汇报，同一张卡验收通过。"""
+    f, project = flow
+    task_id, workspace = finished(f)
+    commit(project, 'main-only.txt')
+    assert '已经往前走' in f.preflight(task_id)['problems'][0]
+    git(workspace, '-c', 'user.name=Agent', '-c', 'user.email=agent@example.invalid', 'merge', '-q', '--no-edit', 'main')
+    assert f.submit_report(report(task_id), 'codex')['accepted']
+    assert f.accept(task_id)['merged'] and (project / 'feature.txt').exists() and (project / 'main-only.txt').exists()
+
+
+def test_report_refused_when_main_already_moved(flow):
+    """交汇报时主分支已经往前走：当场拦下，不等用户说验收通过才发现。"""
+    f, project = flow
+    task_id = f.submit_handoff(handoff(), 'claude-code')['task_id']
+    workspace = Path(f.claim_tasks('codex', [task_id])['claimed'][0]['workspace'])
+    commit(workspace)
+    shot(f, task_id)
+    commit(project, 'main-only.txt')
+    result = f.submit_report(report(task_id), 'codex')
+    assert not result['accepted'] and result['status'] == 'in_progress' and 'git merge main' in result['problems'][0]
+
+
+def test_failed_re_report_keeps_card_in_review(flow):
+    f, _ = flow
+    task_id, workspace = finished(f)
+    (workspace / 'stray.txt').write_text('没提交\n')
+    result = f.submit_report(report(task_id), 'codex')
+    assert not result['accepted'] and result['status'] == 'review' and f.tasks.get_task(task_id)['status'] == 'review'
+    with pytest.raises(ValueError, match='只能是 done'):
+        f.submit_report(report(task_id, outcome='blocked', blocked_reason='x'), 'codex')
+
+
+def test_preflight_reports_main_dir_files_that_block_merge(flow):
+    """主目录留着没提交、任务分支也改了的文件（TASK-158）。"""
+    f, project = flow
+    task_id, _ = finished(f)
+    (project / 'feature.txt').write_text('主目录里的旧副本\n')
+    result = f.preflight(task_id)
+    assert not result['ready'] and 'feature.txt' in result['problems'][0]

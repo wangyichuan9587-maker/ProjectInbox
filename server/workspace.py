@@ -139,6 +139,21 @@ def can_fast_forward(repo, branch, base_branch):
     return git(repo, 'merge-base', '--is-ancestor', 'refs/heads/' + base_branch, 'refs/heads/' + branch, check=False).returncode == 0
 
 
+def already_merged(repo, branch, base_branch):
+    """任务分支是不是已经整个在主分支里了（用户先合并过）。"""
+    return git(repo, 'merge-base', '--is-ancestor', 'refs/heads/' + branch, 'refs/heads/' + base_branch, check=False).returncode == 0
+
+
+def main_dir_conflicts(repo, branch, base_branch):
+    """项目主目录里没提交、而任务分支也改了的文件：合并时 git 会因为它们拒绝。只读。"""
+    dirty = set(git(repo, 'diff', '--name-only', 'HEAD').splitlines()) | set(git(repo, 'ls-files', '--others', '--exclude-standard').splitlines())
+    dirty.discard('')
+    if not dirty:
+        return []
+    changed = set(git(repo, 'diff', '--name-only', 'refs/heads/' + base_branch, 'refs/heads/' + branch).splitlines())
+    return sorted(dirty & changed)
+
+
 def adopt_worktree(project_path, task_id, here):
     """把会话自己已经在用的 worktree 当成任务工作区（领取时 --here）。
 
@@ -235,7 +250,7 @@ def merge_fast_forward(repo, branch, base_branch):
         raise ValueError(f'项目主目录现在在 {current_branch(repo)} 分支上，不是 {base_branch}；请先切回 {base_branch} 再验收')
     result = git(repo, 'merge', '--ff-only', '--no-edit', branch, check=False)
     if result.returncode:
-        raise ValueError(f'{base_branch} 在这期间有了新提交（或主目录有冲突的未提交改动），没法快进合并 {branch}。可以 reject 退回，让 agent 先把工作区更新到最新的 {base_branch} 再汇报。git 原话：' + (result.stderr or result.stdout).strip()[:300])
+        raise ValueError(f'{base_branch} 在这期间有了新提交（或主目录有冲突的未提交改动），没法快进合并 {branch}。让做这张卡的会话在工作区运行 git merge {base_branch}，重跑测试后重新交汇报（submit-report，卡片不用退回），再验收。git 原话：' + (result.stderr or result.stdout).strip()[:300])
     return git(repo, 'rev-parse', 'HEAD')
 
 
